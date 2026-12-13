@@ -170,3 +170,249 @@ def test_openrouter_prints_url_before_browser_launch(no_browser: bool) -> None:
         )
     assert result.exit_code == 0, (result.output, result.exception)
     save.assert_called_once_with("env.OPENROUTER_API_KEY", "sk-or-test-cli", local=True)
+
+
+# --- shared headless detection -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("platform", "env", "expected"),
+    [
+        ("linux", {}, True),
+        ("linux", {"SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22"}, True),
+        ("linux", {"DISPLAY": ":0"}, False),
+        ("linux", {"WAYLAND_DISPLAY": "wayland-0"}, False),
+        # X11 forwarding over SSH still has a usable display
+        ("linux", {"DISPLAY": "localhost:10.0", "SSH_CONNECTION": "x"}, False),
+        ("darwin", {}, False),
+        ("darwin", {"SSH_CONNECTION": "x"}, True),
+        ("win32", {}, False),
+    ],
+)
+def test_is_headless(monkeypatch, platform, env, expected):
+    from gptme.cli import auth
+
+    for var in ("DISPLAY", "WAYLAND_DISPLAY", "SSH_CONNECTION", "SSH_TTY"):
+        monkeypatch.delenv(var, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(auth.sys, "platform", platform)
+    assert auth._is_headless() is expected
+
+
+def test_login_does_not_launch_terminal_browser_when_headless():
+    runner = CliRunner()
+    with (
+        patch(
+            "gptme.cli.auth.requests.post",
+            side_effect=[_resp(200, AUTHORIZE), _resp(200, {"access_token": "t"})],
+        ),
+        patch("gptme.cli.auth.time.sleep"),
+        patch("gptme.cli.auth._is_headless", return_value=True),
+        patch("gptme.cli.auth.webbrowser.open") as browser,
+        patch("gptme.llm.llm_gptme._save_token"),
+    ):
+        result = runner.invoke(main, ["login", "--url", "https://svc.test"])
+    assert result.exit_code == 0, result.output
+    browser.assert_not_called()
+
+
+# --- openai-subscription -------------------------------------------------------
+
+OPENAI_ACCESS_TOKEN = (
+    # header.{"sub": "user-123", "exp": 4102444800}.sig
+    "eyJhbGciOiJub25lIn0."
+    + __import__("base64")
+    .urlsafe_b64encode(b'{"sub": "user-123", "exp": 4102444800}')
+    .decode()
+    .rstrip("=")
+    + ".sig"
+)
+
+
+def _openai_device_server(token_poll_statuses: list[int], usercode_status: int = 200):
+    """Fake auth.openai.com for the Codex-style device code flow.
+
+    Returns (side_effect, calls) for patching ``requests.post``.
+    """
+    from gptme.llm import llm_openai_subscription as sub
+
+    calls: list[tuple[str, dict]] = []
+    polls = iter(token_poll_statuses)
+
+    def post(url, **kwargs):
+        calls.append((url, kwargs))
+        if url == sub.DEVICE_AUTH_USERCODE_URL:
+            return _resp(
+                usercode_status,
+                {
+                    "device_auth_id": "device-auth-123",
+                    "user_code": "CODE-12345",
+                    "interval": "5",
+                },
+            )
+        if url == sub.DEVICE_AUTH_TOKEN_URL:
+            status = next(polls)
+            if status == 200:
+                return _resp(
+                    200,
+                    {
+                        "authorization_code": "poll-code-321",
+                        "code_challenge": "code-challenge-321",
+                        "code_verifier": "code-verifier-321",
+                    },
+                )
+            return _resp(status)
+        if url == sub.OAUTH_TOKEN_URL:
+            return _resp(
+                200,
+                {"access_token": OPENAI_ACCESS_TOKEN, "refresh_token": "refresh-123"},
+            )
+        raise AssertionError(f"unexpected POST {url}")
+
+    return post, calls
+
+
+def _openai_login(args: list[str], post, *, headless: bool = False):
+    runner = CliRunner()
+    with (
+        patch("gptme.llm.llm_openai_subscription.requests.post", side_effect=post),
+        patch("gptme.cli.auth.time.sleep") as sleep,
+        patch("gptme.cli.auth._is_headless", return_value=headless),
+        patch("gptme.cli.auth.webbrowser.open") as browser,
+        patch("gptme.llm.llm_openai_subscription._save_tokens") as save,
+    ):
+        result = runner.invoke(main, ["openai-subscription", *args])
+    return result, sleep, browser, save
+
+
+def test_openai_device_auth_matches_codex_flow():
+    """Request shapes follow codex-rs/login/src/device_code_auth.rs."""
+    from gptme.llm import llm_openai_subscription as sub
+
+    post, calls = _openai_device_server([404, 403, 200])
+    result, sleep, browser, save = _openai_login(
+        ["--device-auth", "--no-browser"], post
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "https://auth.openai.com/codex/device" in result.output
+    assert "CODE-12345" in result.output
+    assert "Authentication successful" in result.output
+    browser.assert_not_called()
+    assert [c.args[0] for c in sleep.call_args_list] == [5, 5, 5]
+
+    urls = [url for url, _ in calls]
+    assert urls == [
+        "https://auth.openai.com/api/accounts/deviceauth/usercode",
+        "https://auth.openai.com/api/accounts/deviceauth/token",
+        "https://auth.openai.com/api/accounts/deviceauth/token",
+        "https://auth.openai.com/api/accounts/deviceauth/token",
+        "https://auth.openai.com/oauth/token",
+    ]
+    assert calls[0][1]["json"] == {"client_id": sub.OAUTH_CLIENT_ID}
+    assert calls[1][1]["json"] == {
+        "device_auth_id": "device-auth-123",
+        "user_code": "CODE-12345",
+    }
+    assert calls[-1][1]["data"] == {
+        "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+        "grant_type": "authorization_code",
+        "code": "poll-code-321",
+        "redirect_uri": "https://auth.openai.com/deviceauth/callback",
+        "code_verifier": "code-verifier-321",
+    }
+
+    save.assert_called_once()
+    saved = save.call_args.args[0]
+    assert saved.access_token == OPENAI_ACCESS_TOKEN
+    assert saved.refresh_token == "refresh-123"
+    assert saved.account_id == "user-123"
+    assert saved.expires_at == 4102444800
+
+
+def test_openai_device_auth_opens_browser_on_desktop():
+    post, _ = _openai_device_server([200])
+    result, _, browser, _ = _openai_login(["--device-auth"], post)
+    assert result.exit_code == 0, result.output
+    browser.assert_called_once_with("https://auth.openai.com/codex/device")
+
+
+def test_openai_device_auth_not_enabled_fails_cleanly():
+    post, _ = _openai_device_server([], usercode_status=404)
+    result, _, _, save = _openai_login(["--device-auth"], post)
+    assert result.exit_code == 1
+    assert "not enabled" in result.output
+    save.assert_not_called()
+
+
+def test_openai_device_auth_unexpected_poll_status_fails():
+    post, _ = _openai_device_server([404, 500])
+    result, _, _, save = _openai_login(["--device-auth"], post)
+    assert result.exit_code == 1
+    assert "status 500" in result.output
+    save.assert_not_called()
+
+
+def test_openai_device_auth_retries_network_blips():
+    post, _ = _openai_device_server([200])
+    attempts = {"n": 0}
+
+    def flaky(url, **kwargs):
+        from gptme.llm import llm_openai_subscription as sub
+
+        if url == sub.DEVICE_AUTH_TOKEN_URL and attempts["n"] == 0:
+            attempts["n"] += 1
+            raise requests.exceptions.ConnectionError("blip")
+        return post(url, **kwargs)
+
+    result, _, _, save = _openai_login(["--device-auth"], flaky)
+    assert result.exit_code == 0, result.output
+    save.assert_called_once()
+
+
+def test_openai_subscription_headless_defaults_to_device_auth():
+    with (
+        patch("gptme.cli.auth._is_headless", return_value=True),
+        patch("gptme.cli.auth._openai_subscription_device_login") as device,
+        patch("gptme.cli.auth._openai_subscription_browser_login") as browser_login,
+    ):
+        device.return_value.account_id = "acct"
+        result = CliRunner().invoke(main, ["openai-subscription"])
+    assert result.exit_code == 0, result.output
+    assert "No display detected" in result.output
+    device.assert_called_once_with(False)
+    browser_login.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("args", "headless", "should_open"),
+    [
+        ([], False, True),  # desktop behaviour unchanged
+        (["--no-browser"], False, False),
+        (["--no-browser"], True, False),  # explicit localhost flow on headless
+    ],
+)
+def test_openai_subscription_browser_flow(args, headless, should_open):
+    seen = {}
+
+    def authenticate(*, on_url_ready, read_callback_url):
+        seen["open"] = on_url_ready("https://auth.openai.com/oauth/authorize?x=1")
+        seen["paste"] = read_callback_url
+        auth = MagicMock()
+        auth.account_id = "acct"
+        return auth
+
+    with (
+        patch("gptme.cli.auth._is_headless", return_value=headless),
+        patch(
+            "gptme.llm.llm_openai_subscription.oauth_authenticate",
+            side_effect=authenticate,
+        ),
+        patch("gptme.cli.auth._openai_subscription_device_login") as device,
+    ):
+        result = CliRunner().invoke(main, ["openai-subscription", *args])
+    assert result.exit_code == 0, (result.output, result.exception)
+    device.assert_not_called()
+    assert seen["open"] is should_open
+    # CliRunner stdin is not a TTY, so the paste fallback stays off here
+    assert seen["paste"] is None
