@@ -51,7 +51,13 @@ def _is_headless() -> bool:
         return False
     if sys.platform == "darwin":
         return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
-    return not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    # BROWSER is honoured by ``webbrowser`` (e.g. wslview, or a script that
+    # forwards URLs to the user's local machine), so a set value means a usable opener.
+    return not (
+        os.environ.get("DISPLAY")
+        or os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("BROWSER")
+    )
 
 
 def _print_device_code_prompt(

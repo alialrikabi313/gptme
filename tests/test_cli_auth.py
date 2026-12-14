@@ -184,6 +184,9 @@ def test_openrouter_prints_url_before_browser_launch(no_browser: bool) -> None:
         ("linux", {"WAYLAND_DISPLAY": "wayland-0"}, False),
         # X11 forwarding over SSH still has a usable display
         ("linux", {"DISPLAY": "localhost:10.0", "SSH_CONNECTION": "x"}, False),
+        # an explicit BROWSER opener (wslview, URL-forwarding script) is usable
+        ("linux", {"BROWSER": "wslview"}, False),
+        ("linux", {"BROWSER": "wslview", "SSH_CONNECTION": "x"}, False),
         ("darwin", {}, False),
         ("darwin", {"SSH_CONNECTION": "x"}, True),
         ("win32", {}, False),
@@ -192,7 +195,7 @@ def test_openrouter_prints_url_before_browser_launch(no_browser: bool) -> None:
 def test_is_headless(monkeypatch, platform, env, expected):
     from gptme.cli import auth
 
-    for var in ("DISPLAY", "WAYLAND_DISPLAY", "SSH_CONNECTION", "SSH_TTY"):
+    for var in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER", "SSH_CONNECTION", "SSH_TTY"):
         monkeypatch.delenv(var, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
